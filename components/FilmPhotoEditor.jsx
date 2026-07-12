@@ -446,16 +446,56 @@ export default function FilmPhotoEditor() {
       </button>
 
       {resultUrl && (
-        <a
-          href={resultUrl}
-          download={`film_${Date.now()}.jpg`}
-          style={styles.downloadLink}
-        >
-          保存された写真をダウンロード
-        </a>
+        <div style={styles.resultBox}>
+          <img src={resultUrl} alt="result" style={styles.preview} />
+
+          <button onClick={() => handleShareOrDownload(resultUrl)} style={styles.saveButton}>
+            写真アプリに保存する
+          </button>
+
+          <p style={styles.hint}>
+            共有シートが開かない場合は、上の画像を長押しして「写真に追加」を
+            選んでください。
+          </p>
+        </div>
       )}
     </div>
   );
+}
+
+// ---- 保存結果の共有/ダウンロード処理 ----
+// iOS Safari は <a download> がdata URLに対して効かないことが多いため、
+// Web Share API (navigator.share) で共有シートを開き、そこから
+// 「画像を保存」させるのが最も確実。対応していない場合は
+// 新しいタブで画像を開き、長押し保存を案内する。
+async function handleShareOrDownload(dataUrl) {
+  try {
+    const res = await fetch(dataUrl);
+    const blob = await res.blob();
+    const fileName = `film_${Date.now()}.jpg`;
+    const file = new File([blob], fileName, { type: "image/jpeg" });
+
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({
+        files: [file],
+        title: "フィルム写真",
+      });
+      return;
+    }
+  } catch (e) {
+    // share自体が失敗/キャンセルされた場合は下のフォールバックへ
+  }
+
+  // フォールバック: 新しいタブで画像を開き、長押し保存を促す
+  const win = window.open();
+  if (win) {
+    win.document.write(
+      `<img src="${dataUrl}" style="max-width:100%" />
+       <p style="font-family:sans-serif;color:#555">
+         この画像を長押しして「写真に追加」を選んでください
+       </p>`
+    );
+  }
 }
 
 // ---- スタイル(ひとあし系のフラットデザインに寄せたシンプルな配色) ----
@@ -540,5 +580,10 @@ const styles = {
     marginTop: 14,
     fontSize: 14,
     color: "#2266cc",
+  },
+  resultBox: {
+    marginTop: 20,
+    paddingTop: 20,
+    borderTop: "1px solid #eee",
   },
 };
