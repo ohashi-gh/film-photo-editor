@@ -1,7 +1,7 @@
 "use client";
 
 /**
- * FilmPhotoEditor (複数写真対応・スタイル改善版)
+ * FilmPhotoEditor (複数写真対応版)
  * -----------------------------------------------------------------------
  * 事前準備 (Next.jsプロジェクト側):
  *   npm install piexifjs leaflet
@@ -16,6 +16,12 @@
  *     枠がアニメーションで強調される
  *   - プリセット(カメラ・レンズ・フィルムの手動入力値)はブラウザの
  *     localStorageに保存され、次回アクセス時も選択肢として残る
+ *
+ * 重要な実装メモ:
+ *   地図初期化のuseEffectはマウント時に1回だけ実行されるため、
+ *   地図を置く<div>は常にDOM上に存在させておく必要がある
+ *   (条件付きレンダリングの中に入れると、divが無い状態で
+ *   初期化が走って失敗し、以後二度と初期化されない)。
  * -----------------------------------------------------------------------
  */
 
@@ -58,7 +64,6 @@ function toExifDateTime(dateStr, timeStr) {
   return `${datePart} ${timePart}`;
 }
 
-// 小数 -> Rational変換 (F値・焦点距離など、常に正の値)
 function parseDecimalToRational(str, precision = 100) {
   if (str === null || str === undefined || String(str).trim() === "") return null;
   const num = parseFloat(str);
@@ -66,7 +71,6 @@ function parseDecimalToRational(str, precision = 100) {
   return [Math.round(num * precision), precision];
 }
 
-// 露出補正 -> SRational変換(負の値も許容)
 function parseSignedDecimalToRational(str, precision = 100) {
   if (str === null || str === undefined || String(str).trim() === "") return null;
   const num = parseFloat(str);
@@ -74,7 +78,6 @@ function parseSignedDecimalToRational(str, precision = 100) {
   return [Math.round(num * precision), precision];
 }
 
-// シャッタースピード "1/125" または "2"(秒) -> Rational変換
 function parseShutterSpeedToRational(str) {
   if (!str || !str.trim()) return null;
   const trimmed = str.trim();
@@ -153,8 +156,8 @@ function PresetField({ label, options, value, onChange, customValue, onCustomCha
             onChange={(e) => onCustomChange(e.target.value)}
             style={styles.input}
           />
-          <button type="button" onClick={() => onRegister(customValue)} disabled={!customValue.trim()} style={styles.ghostButton}>
-            登録
+          <button type="button" onClick={() => onRegister(customValue)} disabled={!customValue.trim()} style={styles.smallButton}>
+            プリセットに登録
           </button>
         </div>
       )}
@@ -173,7 +176,6 @@ export default function FilmPhotoEditor() {
   const [filmCustom, setFilmCustom] = useState("");
   const [filmIso, setFilmIso] = useState("");
 
-  // 詳細設定(オプション・デフォルト非表示)
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [exposureComp, setExposureComp] = useState("");
   const [aperture, setAperture] = useState("");
@@ -186,8 +188,9 @@ export default function FilmPhotoEditor() {
   const [highlightId, setHighlightId] = useState(null);
   const [geoStatus, setGeoStatus] = useState("");
   const [addressInput, setAddressInput] = useState("");
-  const [pendingSearch, setPendingSearch] = useState(null); // { lat, lng, displayName }
+  const [pendingSearch, setPendingSearch] = useState(null);
   const [mapError, setMapError] = useState(null);
+  const [mapReady, setMapReady] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
@@ -228,6 +231,7 @@ export default function FilmPhotoEditor() {
   const effectiveFilm = filmPreset === CUSTOM_OPTION ? filmCustom : filmPreset;
 
   // ---- Leaflet地図の初期化 ----
+  // mapRefの<div>は常にDOM上に存在させているので、マウント時に確実に初期化される。
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -237,7 +241,6 @@ export default function FilmPhotoEditor() {
         if (cancelled || !mapRef.current || mapInstanceRef.current) return;
         leafletRef.current = L;
 
-        // webpack環境でデフォルトマーカー画像が404になる問題への対処
         delete L.Icon.Default.prototype._getIconUrl;
         L.Icon.Default.mergeOptions({
           iconRetinaUrl: "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/images/marker-icon-2x.png",
@@ -264,7 +267,7 @@ export default function FilmPhotoEditor() {
         });
 
         mapInstanceRef.current = map;
-        // 初期化直後にサイズを再計算(コンテナが遅れて表示される場合の対策)
+        setMapReady(true);
         setTimeout(() => map.invalidateSize(), 200);
       } catch (e) {
         console.error("Leaflet init error:", e);
@@ -316,10 +319,10 @@ export default function FilmPhotoEditor() {
     } else {
       previewMarkerRef.current = L.circleMarker([latVal, lngVal], {
         radius: 10,
-        color: "#c9704a",
+        color: "#333",
         weight: 2,
-        fillColor: "#f0a878",
-        fillOpacity: 0.5,
+        fillColor: "#999",
+        fillOpacity: 0.4,
         dashArray: "4,3",
       }).addTo(map);
     }
@@ -333,7 +336,6 @@ export default function FilmPhotoEditor() {
     }
   }, []);
 
-  // 写真ごとの完了判定 + 自動フォーカス送り(日付+位置情報が揃ったら次へ)
   const checkAutoAdvance = (photoId, updatedFields) => {
     setPhotos((prev) => {
       const updated = prev.map((p) => (p.id === photoId ? { ...p, ...updatedFields } : p));
@@ -369,7 +371,6 @@ export default function FilmPhotoEditor() {
     placeMarker(latVal, lngVal);
   };
 
-  // ---- 住所検索(結果はプレビューのみ。適用ボタンで確定) ----
   const handleAddressSearch = async () => {
     const id = activePhotoId;
     if (!addressInput.trim() || !id) return;
@@ -527,7 +528,6 @@ export default function FilmPhotoEditor() {
           zeroth[piexif.ImageIFD.DateTime] = exifDateTime;
         }
 
-        // ISOは正式なEXIFフィールドに記録(キャプション文字列ではない)
         if (isoNum && !isNaN(isoNum)) {
           exif[piexif.ExifIFD.ISOSpeedRatings] = isoNum;
         }
@@ -536,7 +536,6 @@ export default function FilmPhotoEditor() {
         if (shutterRational) exif[piexif.ExifIFD.ExposureTime] = shutterRational;
         if (focalRational) exif[piexif.ExifIFD.FocalLength] = focalRational;
 
-        // フィルム種類は標準EXIFに項目がないためImageDescriptionに格納
         if (effectiveFilm) {
           zeroth[piexif.ImageIFD.ImageDescription] = `Film: ${effectiveFilm}`;
         }
@@ -612,18 +611,16 @@ export default function FilmPhotoEditor() {
     <div style={styles.page}>
       <style>{`
         @keyframes photoHighlight {
-          0% { box-shadow: 0 0 0 0 rgba(201,112,74,0.55); }
-          50% { box-shadow: 0 0 0 10px rgba(201,112,74,0.22); }
-          100% { box-shadow: 0 0 0 0 rgba(201,112,74,0); }
+          0% { box-shadow: 0 0 0 0 rgba(34,34,34,0.4); }
+          50% { box-shadow: 0 0 0 8px rgba(34,34,34,0.15); }
+          100% { box-shadow: 0 0 0 0 rgba(34,34,34,0); }
         }
-        .fpe-card { transition: outline-color 0.2s ease, transform 0.15s ease; }
-        .fpe-card:active { transform: scale(0.98); }
       `}</style>
 
       <h1 style={styles.title}>フィルム写真メタデータ編集</h1>
 
       <section style={styles.section}>
-        <h2 style={styles.h2}>共通設定 <span style={styles.h2Sub}>(全写真に適用)</span></h2>
+        <h2 style={styles.h2}>共通設定(全写真に適用)</h2>
         <PresetField label="カメラ" options={cameraOptions} value={cameraPreset} onChange={setCameraPreset}
           customValue={cameraCustom} onCustomChange={setCameraCustom} onRegister={(v) => registerPreset("cameras", v)} />
         <PresetField label="レンズ" options={lensOptions} value={lensPreset} onChange={setLensPreset}
@@ -635,8 +632,8 @@ export default function FilmPhotoEditor() {
           <input type="text" placeholder="例: 400" value={filmIso} onChange={(e) => setFilmIso(e.target.value)} style={styles.input} />
         </div>
 
-        <button type="button" onClick={() => setShowAdvanced((v) => !v)} style={styles.disclosureButton}>
-          {showAdvanced ? "詳細設定を隠す ▴" : "詳細設定を表示(露出・F値・シャッタースピード・焦点距離) ▾"}
+        <button type="button" onClick={() => setShowAdvanced((v) => !v)} style={styles.smallButtonFull}>
+          {showAdvanced ? "詳細設定を隠す" : "詳細設定を表示(露出・F値・シャッタースピード・焦点距離)"}
         </button>
 
         {showAdvanced && (
@@ -662,7 +659,7 @@ export default function FilmPhotoEditor() {
       </section>
 
       <section style={styles.section}>
-        <h2 style={styles.h2}>写真 <span style={styles.h2Sub}>(複数選択可)</span></h2>
+        <h2 style={styles.h2}>写真(複数選択可)</h2>
         <label style={styles.uploadLabel}>
           写真を選択(複数可)
           <input type="file" accept="image/*" multiple onChange={handleFilesChange} style={{ display: "none" }} />
@@ -673,11 +670,10 @@ export default function FilmPhotoEditor() {
           {photos.map((p) => (
             <div
               key={p.id}
-              className="fpe-card"
               onClick={() => selectActivePhoto(p.id)}
               style={{
                 ...styles.photoCard,
-                outline: p.id === activePhotoId ? "2px solid #c9704a" : "1px solid #ece7e0",
+                outline: p.id === activePhotoId ? "2px solid #222" : "1px solid #ddd",
                 animation: p.id === highlightId ? "photoHighlight 0.7s ease-out" : "none",
               }}
             >
@@ -692,7 +688,7 @@ export default function FilmPhotoEditor() {
                 <input type="time" value={p.time} onChange={(e) => updateDateField(p.id, "time", e.target.value)} style={styles.inputSmall} />
               </div>
               {p.lat != null ? (
-                <p style={styles.hintTiny}>📍 {p.lat.toFixed(4)}, {p.lng.toFixed(4)}</p>
+                <p style={styles.hintTiny}>緯度経度: {p.lat.toFixed(4)}, {p.lng.toFixed(4)}</p>
               ) : (
                 <p style={styles.hintTiny}>位置情報未設定</p>
               )}
@@ -701,42 +697,47 @@ export default function FilmPhotoEditor() {
         </div>
       </section>
 
-      {photos.length > 0 && (
-        <section style={styles.section}>
-          <h2 style={styles.h2}>
-            位置情報 <span style={styles.h2Sub}>(選択中: {photos.findIndex((p) => p.id === activePhotoId) + 1 || "-"} 枚目)</span>
-          </h2>
-          <div style={styles.row}>
-            <input
-              type="text"
-              placeholder="住所・地名を入力"
-              value={addressInput}
-              onChange={(e) => setAddressInput(e.target.value)}
-              style={{ ...styles.input, flex: 1 }}
-            />
-            <button onClick={handleAddressSearch} style={styles.ghostButton}>検索</button>
-          </div>
+      {/* 位置情報セクションは常に表示(mapRefのdivを常にマウントしておくため) */}
+      <section style={styles.section}>
+        <h2 style={styles.h2}>
+          位置情報{photos.length > 0 ? `(選択中: ${photos.findIndex((p) => p.id === activePhotoId) + 1 || "-"} 枚目)` : ""}
+        </h2>
+        {photos.length === 0 && <p style={styles.hint}>写真を読み込むと、ここで位置情報を設定できます。</p>}
 
-          {geoStatus && <p style={styles.hint}>{geoStatus}</p>}
-
-          {pendingSearch && (
-            <div style={styles.pendingBox}>
-              <p style={styles.hintStrong}>候補: {pendingSearch.displayName}</p>
-              <div style={styles.row}>
-                <button onClick={applyPendingSearch} style={styles.primaryButtonSmall}>この位置を適用</button>
-                <button onClick={discardPendingSearch} style={styles.ghostButton}>取り消し</button>
-              </div>
-            </div>
-          )}
-
-          <p style={styles.hint}>地図をタップしてピンを設置、またはピンをドラッグして調整できます。</p>
-          {mapError && <p style={styles.error}>{mapError}</p>}
-          <div ref={mapRef} style={styles.map} />
-          <button type="button" onClick={copyActiveLocationToAll} style={styles.ghostButtonFull}>
-            この位置情報を全ての写真に適用
+        <div style={styles.row}>
+          <input
+            type="text"
+            placeholder="住所・地名を入力"
+            value={addressInput}
+            onChange={(e) => setAddressInput(e.target.value)}
+            disabled={!activePhotoId}
+            style={{ ...styles.input, flex: 1 }}
+          />
+          <button onClick={handleAddressSearch} disabled={!activePhotoId} style={styles.smallButton}>
+            検索
           </button>
-        </section>
-      )}
+        </div>
+
+        {geoStatus && <p style={styles.hint}>{geoStatus}</p>}
+
+        {pendingSearch && (
+          <div style={styles.pendingBox}>
+            <p style={styles.hintStrong}>候補: {pendingSearch.displayName}</p>
+            <div style={styles.row}>
+              <button onClick={applyPendingSearch} style={styles.smallButton}>この位置を適用</button>
+              <button onClick={discardPendingSearch} style={styles.smallButtonGhost}>取り消し</button>
+            </div>
+          </div>
+        )}
+
+        <p style={styles.hint}>地図をタップしてピンを設置、またはピンをドラッグして調整できます。</p>
+        {mapError && <p style={styles.error}>{mapError}</p>}
+        {!mapReady && !mapError && <p style={styles.hint}>地図を読み込み中...</p>}
+        <div ref={mapRef} style={styles.map} />
+        <button type="button" onClick={copyActiveLocationToAll} disabled={!activePhotoId} style={styles.smallButtonFull}>
+          この位置情報を全ての写真に適用
+        </button>
+      </section>
 
       {error && <p style={styles.error}>{error}</p>}
 
@@ -755,7 +756,7 @@ export default function FilmPhotoEditor() {
             {results.map((r) => (
               <div key={r.id} style={styles.photoCard}>
                 <img src={r.dataUrl} alt="result" style={styles.thumb} />
-                <button onClick={() => handleShareOne(r)} style={styles.ghostButtonFull}>この写真を保存</button>
+                <button onClick={() => handleShareOne(r)} style={styles.smallButtonFull}>この写真を保存</button>
               </div>
             ))}
           </div>
@@ -766,174 +767,81 @@ export default function FilmPhotoEditor() {
   );
 }
 
-// ---- スタイル(スタイリッシュ寄りのフラットデザイン) ----
-const colors = {
-  bg: "#faf8f5",
-  card: "#ffffff",
-  accent: "#c9704a",
-  accentDark: "#a85a38",
-  text: "#2a2a28",
-  textMuted: "#8f8a82",
-  border: "#ece7e0",
-};
-
+// ---- スタイル(以前のシンプルな黒白フラットデザイン) ----
 const styles = {
   page: {
-    maxWidth: 540,
+    maxWidth: 520,
     margin: "0 auto",
-    padding: "24px 18px 70px",
+    padding: "20px 16px 60px",
     fontFamily: "-apple-system, BlinkMacSystemFont, 'Hiragino Sans', sans-serif",
-    color: colors.text,
-    background: colors.bg,
+    color: "#222",
   },
-  title: { fontSize: 21, fontWeight: 800, marginBottom: 22, letterSpacing: "-0.01em" },
-  section: {
-    marginBottom: 22,
-    padding: 18,
-    background: colors.card,
-    borderRadius: 16,
-    boxShadow: "0 1px 3px rgba(0,0,0,0.05), 0 1px 2px rgba(0,0,0,0.04)",
-    border: `1px solid ${colors.border}`,
-  },
-  h2: { fontSize: 13, fontWeight: 700, marginBottom: 14, color: colors.text, textTransform: "uppercase", letterSpacing: "0.04em" },
-  h2Sub: { fontWeight: 400, textTransform: "none", color: colors.textMuted, letterSpacing: "normal", fontSize: 12 },
+  title: { fontSize: 20, fontWeight: 700, marginBottom: 20 },
+  section: { marginBottom: 24, paddingBottom: 20, borderBottom: "1px solid #eee" },
+  h2: { fontSize: 14, fontWeight: 600, marginBottom: 10, color: "#555" },
   presetField: { marginBottom: 14 },
-  smallLabel: { display: "block", fontSize: 12, color: colors.textMuted, marginBottom: 5 },
+  smallLabel: { display: "block", fontSize: 12, color: "#888", marginBottom: 4 },
   uploadLabel: {
     display: "inline-block",
-    padding: "12px 20px",
-    background: colors.text,
+    padding: "10px 18px",
+    background: "#222",
     color: "#fff",
-    borderRadius: 999,
+    borderRadius: 8,
     fontSize: 14,
-    fontWeight: 600,
     cursor: "pointer",
   },
   row: { display: "flex", gap: 8, marginBottom: 8 },
-  input: {
-    flex: 1,
-    padding: "11px 13px",
-    border: `1px solid ${colors.border}`,
-    borderRadius: 10,
-    fontSize: 14,
-    background: "#fdfcfb",
-    color: colors.text,
-  },
-  inputSmall: {
-    flex: 1,
-    padding: "7px 9px",
-    border: `1px solid ${colors.border}`,
-    borderRadius: 8,
-    fontSize: 12,
-    background: "#fdfcfb",
-  },
-  select: {
-    width: "100%",
-    padding: "11px 13px",
-    border: `1px solid ${colors.border}`,
-    borderRadius: 10,
-    fontSize: 14,
-    marginBottom: 6,
-    background: "#fdfcfb",
-    color: colors.text,
-  },
-  disclosureButton: {
+  input: { flex: 1, padding: "10px 12px", border: "1px solid #ddd", borderRadius: 8, fontSize: 14 },
+  inputSmall: { flex: 1, padding: "6px 8px", border: "1px solid #ddd", borderRadius: 6, fontSize: 12 },
+  select: { width: "100%", padding: "10px 12px", border: "1px solid #ddd", borderRadius: 8, fontSize: 14, marginBottom: 6 },
+  advancedBox: { marginTop: 14, paddingTop: 14, borderTop: "1px dashed #ddd" },
+  map: { height: 260, borderRadius: 8, overflow: "hidden", marginTop: 8, marginBottom: 10, border: "1px solid #ddd" },
+  hint: { fontSize: 12, color: "#888", marginTop: 4 },
+  hintStrong: { fontSize: 12, color: "#222", fontWeight: 600, marginBottom: 6 },
+  hintTiny: { fontSize: 10, color: "#999", margin: "4px 0" },
+  error: { color: "#c0392b", fontSize: 13, marginBottom: 12 },
+  smallButton: { padding: "0 16px", background: "#222", color: "#fff", border: "none", borderRadius: 8, fontSize: 14 },
+  smallButtonGhost: { padding: "0 16px", background: "#fff", color: "#222", border: "1px solid #ddd", borderRadius: 8, fontSize: 14 },
+  smallButtonFull: {
     width: "100%",
     padding: "10px 0",
-    background: "transparent",
-    color: colors.accentDark,
-    border: `1px dashed ${colors.border}`,
-    borderRadius: 10,
-    fontSize: 12,
-    fontWeight: 600,
-    marginTop: 4,
-    cursor: "pointer",
-  },
-  advancedBox: { marginTop: 14, paddingTop: 14, borderTop: `1px dashed ${colors.border}` },
-  map: { height: 260, borderRadius: 12, overflow: "hidden", marginTop: 8, marginBottom: 10, border: `1px solid ${colors.border}` },
-  hint: { fontSize: 12, color: colors.textMuted, marginTop: 4, lineHeight: 1.5 },
-  hintStrong: { fontSize: 12, color: colors.text, fontWeight: 600, marginBottom: 6 },
-  hintTiny: { fontSize: 10, color: colors.textMuted, margin: "6px 0 0" },
-  error: { color: "#b1432b", fontSize: 13, marginBottom: 12, fontWeight: 600 },
-  ghostButton: {
-    padding: "0 18px",
-    background: "transparent",
-    color: colors.text,
-    border: `1px solid ${colors.border}`,
-    borderRadius: 10,
-    fontSize: 13,
-    fontWeight: 600,
-    cursor: "pointer",
-  },
-  ghostButtonFull: {
-    width: "100%",
-    padding: "9px 0",
-    background: "transparent",
-    color: colors.text,
-    border: `1px solid ${colors.border}`,
-    borderRadius: 10,
-    fontSize: 12,
-    fontWeight: 600,
-    marginTop: 6,
-    cursor: "pointer",
-  },
-  primaryButtonSmall: {
-    padding: "9px 18px",
-    background: colors.accent,
-    color: "#fff",
+    background: "#eee",
+    color: "#222",
     border: "none",
-    borderRadius: 10,
+    borderRadius: 8,
     fontSize: 13,
-    fontWeight: 700,
-    cursor: "pointer",
+    marginTop: 4,
   },
-  pendingBox: {
-    background: "#fbf1ea",
-    border: `1px solid #eecfb8`,
-    borderRadius: 10,
-    padding: 12,
-    marginBottom: 10,
-  },
+  pendingBox: { background: "#f7f7f7", border: "1px solid #ddd", borderRadius: 8, padding: 10, marginBottom: 10 },
   saveButton: {
     width: "100%",
-    padding: "15px 0",
-    background: colors.accent,
+    padding: "14px 0",
+    background: "#222",
     color: "#fff",
     border: "none",
-    borderRadius: 14,
+    borderRadius: 10,
     fontSize: 15,
-    fontWeight: 700,
+    fontWeight: 600,
     cursor: "pointer",
     marginBottom: 10,
-    boxShadow: "0 4px 14px rgba(201,112,74,0.32)",
   },
-  resultBox: { marginTop: 20, paddingTop: 20 },
-  photoGrid: {
-    display: "grid",
-    gridTemplateColumns: "repeat(auto-fill, minmax(140px, 1fr))",
-    gap: 12,
-    marginTop: 12,
-  },
-  photoCard: {
-    borderRadius: 12,
-    padding: 10,
-    background: "#fdfcfb",
-    cursor: "pointer",
-  },
+  resultBox: { marginTop: 20, paddingTop: 20, borderTop: "1px solid #eee" },
+  photoGrid: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(130px, 1fr))", gap: 10, marginTop: 12 },
+  photoCard: { borderRadius: 8, padding: 8, background: "#fafafa", cursor: "pointer" },
   thumbWrap: { position: "relative" },
-  thumb: { width: "100%", height: 110, objectFit: "cover", borderRadius: 8, display: "block" },
+  thumb: { width: "100%", height: 100, objectFit: "cover", borderRadius: 6, display: "block" },
   deleteBadge: {
     position: "absolute",
-    top: 6,
-    right: 6,
-    width: 24,
-    height: 24,
+    top: 4,
+    right: 4,
+    width: 22,
+    height: 22,
     borderRadius: "50%",
-    background: "rgba(30,28,26,0.6)",
+    background: "rgba(0,0,0,0.55)",
     color: "#fff",
     border: "none",
-    fontSize: 15,
-    lineHeight: "24px",
+    fontSize: 14,
+    lineHeight: "22px",
     padding: 0,
     cursor: "pointer",
     display: "flex",
