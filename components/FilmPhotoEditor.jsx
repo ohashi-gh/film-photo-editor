@@ -1,61 +1,58 @@
 "use client";
 
 /**
- * FilmPhotoEditor
+ * FilmPhotoEditor (複数写真対応版)
  * -----------------------------------------------------------------------
- * フィルムをスキャンした写真データに対して
- *   - 撮影日時
- *   - カメラメーカー / 機種
- *   - フィルム種類 / ISO
- *   - 位置情報(地図クリック or 住所入力)
- * を編集し、EXIFとして書き込んだJPEGを出力するコンポーネント。
+ * フィルムをスキャンした複数の写真データに対して
+ *   - カメラ / レンズ / フィルム種類 / ISO  … 全写真共通の設定として一括適用
+ *   - 撮影日時                              … 写真ごとに個別入力
+ *   - 位置情報                              … 写真ごとに地図/住所で設定、
+ *                                              一括コピーも可能
+ * を編集し、EXIFを書き込んだJPEGを出力するコンポーネント。
  *
  * 事前準備 (Next.jsプロジェクト側):
  *   npm install piexifjs leaflet
  *
- * 使い方:
- *   import FilmPhotoEditor from "@/components/FilmPhotoEditor";
- *   export default function Page() { return <FilmPhotoEditor />; }
- *
- * 注意:
- *   - piexifjs は JPEG のみ対応。PNG/HEIC/TIFF はcanvas経由でJPEGに変換してから書き込む。
- *   - 住所検索は Nominatim (OpenStreetMap) の無料APIを利用。個人利用の範囲を想定。
- *     本番運用で大量アクセスする場合は利用ポリシーを確認し、必要なら有料の
- *     ジオコーディングサービスに切り替えること。
- *   - iOSアプリ(WKWebView)から呼ぶ場合、保存時に
- *     window.webkit.messageHandlers.savePhoto.postMessage({ base64, fileName })
- *     のようなブリッジを用意しておくと、写真ライブラリへの保存が可能。
- *     未対応環境ではブラウザのダウンロードにフォールバックする。
+ * プリセット(カメラ・レンズ・フィルムの手動入力値)はブラウザの
+ * localStorageに保存され、次回アクセス時も選択肢として残る。
  * -----------------------------------------------------------------------
  */
 
 import { useState, useRef, useEffect, useCallback } from "react";
 
-// ---- 定数 ------------------------------------------------------------
+// ---- デフォルトプリセット ---------------------------------------------
 
-const CAMERA_PRESETS = [
+const DEFAULT_CAMERA_PRESETS = [
   "Nikon FM2",
   "Canon AE-1",
   "OLYMPUS OM-1",
   "PENTAX K1000",
   "Contax T2",
-  "その他(手入力)",
 ];
 
-const FILM_PRESETS = [
+const DEFAULT_LENS_PRESETS = [
+  "50mm F1.4",
+  "35mm F2",
+  "28mm F2.8",
+  "85mm F1.8",
+];
+
+const DEFAULT_FILM_PRESETS = [
   "Kodak Portra 400",
   "Kodak Gold 200",
   "Kodak ColorPlus 200",
   "Fujifilm Superia 400",
   "Fujifilm C200",
+  "Fujicolor 100",
   "Ilford HP5 Plus 400",
   "Kodak Tri-X 400",
-  "その他(手入力)",
 ];
+
+const CUSTOM_OPTION = "その他(手動入力)";
+const STORAGE_KEY = "filmPhotoEditor:presets";
 
 // ---- ユーティリティ ----------------------------------------------------
 
-// 10進の緯度経度 -> EXIF用のDMS(度分秒)有理数配列に変換
 function toDMSRational(decimal) {
   const abs = Math.abs(decimal);
   const deg = Math.floor(abs);
@@ -69,7 +66,6 @@ function toDMSRational(decimal) {
   ];
 }
 
-// "YYYY-MM-DD" + "HH:MM" -> EXIF DateTime形式 "YYYY:MM:DD HH:MM:SS"
 function toExifDateTime(dateStr, timeStr) {
   if (!dateStr) return null;
   const datePart = dateStr.replace(/-/g, ":");
@@ -77,7 +73,6 @@ function toExifDateTime(dateStr, timeStr) {
   return `${datePart} ${timePart}`;
 }
 
-// 任意画像ファイル -> JPEG base64 (data URL) に正規化
 function normalizeToJpegDataUrl(file, quality = 0.92) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -99,35 +94,121 @@ function normalizeToJpegDataUrl(file, quality = 0.92) {
   });
 }
 
+function loadCustomPresets() {
+  if (typeof window === "undefined") return { cameras: [], lenses: [], films: [] };
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return { cameras: [], lenses: [], films: [] };
+    const parsed = JSON.parse(raw);
+    return {
+      cameras: parsed.cameras || [],
+      lenses: parsed.lenses || [],
+      films: parsed.films || [],
+    };
+  } catch (e) {
+    return { cameras: [], lenses: [], films: [] };
+  }
+}
+
+function saveCustomPresets(presets) {
+  if (typeof window === "undefined") return;
+  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(presets));
+}
+
+let photoIdCounter = 0;
+function nextPhotoId() {
+  photoIdCounter += 1;
+  return `photo-${Date.now()}-${photoIdCounter}`;
+}
+
+// ---- 共通プリセット選択コンポーネント(プリセット登録ボタン付き) ----
+function PresetField({ label, options, value, onChange, customValue, onCustomChange, onRegister }) {
+  const isCustom = value === CUSTOM_OPTION;
+  return (
+    <div style={styles.presetField}>
+      <label style={styles.smallLabel}>{label}</label>
+      <select value={value} onChange={(e) => onChange(e.target.value)} style={styles.select}>
+        {options.map((o) => (
+          <option key={o} value={o}>
+            {o}
+          </option>
+        ))}
+        <option value={CUSTOM_OPTION}>{CUSTOM_OPTION}</option>
+      </select>
+      {isCustom && (
+        <div style={styles.row}>
+          <input
+            type="text"
+            placeholder={`${label}を入力`}
+            value={customValue}
+            onChange={(e) => onCustomChange(e.target.value)}
+            style={styles.input}
+          />
+          <button
+            type="button"
+            onClick={() => onRegister(customValue)}
+            disabled={!customValue.trim()}
+            style={styles.smallButton}
+          >
+            プリセットに登録
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function FilmPhotoEditor() {
-  const [file, setFile] = useState(null);
-  const [previewUrl, setPreviewUrl] = useState(null);
-  const [jpegDataUrl, setJpegDataUrl] = useState(null);
-  const [loadingImage, setLoadingImage] = useState(false);
+  // ---- 共通設定(カメラ・レンズ・フィルム) ----
+  const [customPresets, setCustomPresets] = useState({ cameras: [], lenses: [], films: [] });
+
+  const [cameraPreset, setCameraPreset] = useState(DEFAULT_CAMERA_PRESETS[0]);
+  const [cameraCustom, setCameraCustom] = useState("");
+  const [lensPreset, setLensPreset] = useState(DEFAULT_LENS_PRESETS[0]);
+  const [lensCustom, setLensCustom] = useState("");
+  const [filmPreset, setFilmPreset] = useState(DEFAULT_FILM_PRESETS[0]);
+  const [filmCustom, setFilmCustom] = useState("");
+  const [filmIso, setFilmIso] = useState("");
+
+  // ---- 写真リスト ----
+  const [photos, setPhotos] = useState([]);
+  const [loadingPhotos, setLoadingPhotos] = useState(false);
+  const [activePhotoId, setActivePhotoId] = useState(null);
+  const [geoStatus, setGeoStatus] = useState("");
+  const [addressInput, setAddressInput] = useState("");
+
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
-  const [resultUrl, setResultUrl] = useState(null);
-
-  // フォーム状態
-  const [date, setDate] = useState("");
-  const [time, setTime] = useState("");
-  const [cameraMake, setCameraMake] = useState("");
-  const [cameraModel, setCameraModel] = useState("");
-  const [cameraPreset, setCameraPreset] = useState(CAMERA_PRESETS[0]);
-  const [filmPreset, setFilmPreset] = useState(FILM_PRESETS[0]);
-  const [filmType, setFilmType] = useState(FILM_PRESETS[0]);
-  const [filmIso, setFilmIso] = useState("");
-  const [address, setAddress] = useState("");
-  const [lat, setLat] = useState(null);
-  const [lng, setLng] = useState(null);
-  const [geoStatus, setGeoStatus] = useState("");
+  const [results, setResults] = useState([]);
 
   const mapRef = useRef(null);
   const mapInstanceRef = useRef(null);
   const markerRef = useRef(null);
   const leafletRef = useRef(null);
 
-  // ---- Leaflet地図の初期化(クライアントのみ) ----
+  useEffect(() => {
+    setCustomPresets(loadCustomPresets());
+  }, []);
+
+  const registerPreset = (type, value) => {
+    if (!value || !value.trim()) return;
+    setCustomPresets((prev) => {
+      const key = type;
+      if (prev[key].includes(value)) return prev;
+      const updated = { ...prev, [key]: [...prev[key], value] };
+      saveCustomPresets(updated);
+      return updated;
+    });
+  };
+
+  const cameraOptions = [...DEFAULT_CAMERA_PRESETS, ...customPresets.cameras];
+  const lensOptions = [...DEFAULT_LENS_PRESETS, ...customPresets.lenses];
+  const filmOptions = [...DEFAULT_FILM_PRESETS, ...customPresets.films];
+
+  const effectiveCamera = cameraPreset === CUSTOM_OPTION ? cameraCustom : cameraPreset;
+  const effectiveLens = lensPreset === CUSTOM_OPTION ? lensCustom : lensPreset;
+  const effectiveFilm = filmPreset === CUSTOM_OPTION ? filmCustom : filmPreset;
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -135,16 +216,14 @@ export default function FilmPhotoEditor() {
       if (cancelled || !mapRef.current || mapInstanceRef.current) return;
       leafletRef.current = L;
 
-      const map = L.map(mapRef.current).setView([35.681236, 139.767125], 12); // 東京駅初期値
+      const map = L.map(mapRef.current).setView([35.681236, 139.767125], 12);
       L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
         maxZoom: 19,
         attribution: "&copy; OpenStreetMap contributors",
       }).addTo(map);
 
       map.on("click", (e) => {
-        setLat(e.latlng.lat);
-        setLng(e.latlng.lng);
-        placeMarker(e.latlng.lat, e.latlng.lng);
+        applyLocationToActive(e.latlng.lat, e.latlng.lng);
         reverseGeocode(e.latlng.lat, e.latlng.lng);
       });
 
@@ -172,24 +251,30 @@ export default function FilmPhotoEditor() {
     map.setView([latVal, lngVal], map.getZoom() < 14 ? 15 : map.getZoom());
   }, []);
 
-  // ---- 住所 -> 座標(順ジオコーディング) ----
+  const applyLocationToActive = (latVal, lngVal) => {
+    if (!activePhotoId) return;
+    setPhotos((prev) =>
+      prev.map((p) => (p.id === activePhotoId ? { ...p, lat: latVal, lng: lngVal } : p))
+    );
+    placeMarker(latVal, lngVal);
+  };
+
   const handleAddressSearch = async () => {
-    if (!address.trim()) return;
+    if (!addressInput.trim() || !activePhotoId) return;
     setGeoStatus("検索中...");
     try {
       const res = await fetch(
-        `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(
-          address
-        )}`,
+        `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(addressInput)}`,
         { headers: { Accept: "application/json" } }
       );
       const data = await res.json();
       if (data && data[0]) {
         const latVal = parseFloat(data[0].lat);
         const lngVal = parseFloat(data[0].lon);
-        setLat(latVal);
-        setLng(lngVal);
-        placeMarker(latVal, lngVal);
+        applyLocationToActive(latVal, lngVal);
+        setPhotos((prev) =>
+          prev.map((p) => (p.id === activePhotoId ? { ...p, address: addressInput } : p))
+        );
         setGeoStatus("");
       } else {
         setGeoStatus("見つかりませんでした");
@@ -199,7 +284,6 @@ export default function FilmPhotoEditor() {
     }
   };
 
-  // ---- 座標 -> 住所(逆ジオコーディング) ----
   const reverseGeocode = async (latVal, lngVal) => {
     try {
       const res = await fetch(
@@ -207,93 +291,136 @@ export default function FilmPhotoEditor() {
         { headers: { Accept: "application/json" } }
       );
       const data = await res.json();
-      if (data && data.display_name) {
-        setAddress(data.display_name);
+      if (data && data.display_name && activePhotoId) {
+        setAddressInput(data.display_name);
+        setPhotos((prev) =>
+          prev.map((p) => (p.id === activePhotoId ? { ...p, address: data.display_name } : p))
+        );
       }
     } catch (e) {
-      // 逆ジオコーディング失敗時は無視(座標は既に保持済み)
+      // 無視
     }
   };
 
-  // ---- ファイル選択 ----
-  const handleFileChange = async (e) => {
-    const f = e.target.files?.[0];
-    if (!f) return;
+  const copyActiveLocationToAll = () => {
+    const active = photos.find((p) => p.id === activePhotoId);
+    if (!active || active.lat == null) return;
+    setPhotos((prev) =>
+      prev.map((p) => ({ ...p, lat: active.lat, lng: active.lng, address: active.address }))
+    );
+  };
+
+  const handleFilesChange = async (e) => {
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0) return;
     setError(null);
-    setResultUrl(null);
-    setFile(f);
-    setLoadingImage(true);
+    setResults([]);
+    setLoadingPhotos(true);
     try {
-      const dataUrl = await normalizeToJpegDataUrl(f);
-      setJpegDataUrl(dataUrl);
-      setPreviewUrl(dataUrl);
+      const newPhotos = await Promise.all(
+        files.map(async (file) => {
+          const dataUrl = await normalizeToJpegDataUrl(file);
+          return {
+            id: nextPhotoId(),
+            file,
+            previewUrl: dataUrl,
+            jpegDataUrl: dataUrl,
+            date: "",
+            time: "",
+            lat: null,
+            lng: null,
+            address: "",
+          };
+        })
+      );
+      setPhotos((prev) => [...prev, ...newPhotos]);
+      if (!activePhotoId && newPhotos.length > 0) {
+        setActivePhotoId(newPhotos[0].id);
+      }
     } catch (e) {
       setError("画像の読み込みに失敗しました");
     } finally {
-      setLoadingImage(false);
+      setLoadingPhotos(false);
     }
   };
 
-  const effectiveCameraModel =
-    cameraPreset === "その他(手入力)" ? cameraModel : cameraPreset;
-  const effectiveFilmType =
-    filmPreset === "その他(手入力)" ? filmType : filmPreset;
+  const updatePhotoField = (id, field, value) => {
+    setPhotos((prev) => prev.map((p) => (p.id === id ? { ...p, [field]: value } : p)));
+  };
 
-  // ---- 保存(EXIF書き込み) ----
-  const handleSave = async () => {
-    if (!jpegDataUrl) {
-      setError("先に写真を選択してください");
+  const removePhoto = (id) => {
+    setPhotos((prev) => prev.filter((p) => p.id !== id));
+    if (activePhotoId === id) {
+      setActivePhotoId(null);
+    }
+  };
+
+  const selectActivePhoto = (id) => {
+    setActivePhotoId(id);
+    const p = photos.find((ph) => ph.id === id);
+    setAddressInput(p?.address || "");
+    if (p?.lat != null) {
+      placeMarker(p.lat, p.lng);
+    }
+  };
+
+  const handleSaveAll = async () => {
+    if (photos.length === 0) {
+      setError("写真を読み込んでください");
       return;
     }
     setSaving(true);
     setError(null);
     try {
       const piexif = (await import("piexifjs")).default;
+      const outputs = [];
 
-      const zeroth = {};
-      const exif = {};
-      const gps = {};
+      for (const photo of photos) {
+        const zeroth = {};
+        const exif = {};
+        const gps = {};
 
-      if (effectiveCameraModel) {
-        zeroth[piexif.ImageIFD.Make] = cameraMake || "";
-        zeroth[piexif.ImageIFD.Model] = effectiveCameraModel;
+        if (effectiveCamera) {
+          zeroth[piexif.ImageIFD.Model] = effectiveCamera;
+        }
+        if (effectiveLens) {
+          exif[piexif.ExifIFD.LensModel] = effectiveLens;
+        }
+
+        const exifDateTime = toExifDateTime(photo.date, photo.time);
+        if (exifDateTime) {
+          exif[piexif.ExifIFD.DateTimeOriginal] = exifDateTime;
+          exif[piexif.ExifIFD.DateTimeDigitized] = exifDateTime;
+          zeroth[piexif.ImageIFD.DateTime] = exifDateTime;
+        }
+
+        const descParts = [];
+        if (effectiveFilm) descParts.push(`Film: ${effectiveFilm}`);
+        if (filmIso) descParts.push(`ISO: ${filmIso}`);
+        if (descParts.length > 0) {
+          zeroth[piexif.ImageIFD.ImageDescription] = descParts.join(" / ");
+        }
+
+        if (photo.lat != null && photo.lng != null) {
+          gps[piexif.GPSIFD.GPSLatitudeRef] = photo.lat >= 0 ? "N" : "S";
+          gps[piexif.GPSIFD.GPSLatitude] = toDMSRational(photo.lat);
+          gps[piexif.GPSIFD.GPSLongitudeRef] = photo.lng >= 0 ? "E" : "W";
+          gps[piexif.GPSIFD.GPSLongitude] = toDMSRational(photo.lng);
+        }
+
+        const exifObj = { "0th": zeroth, Exif: exif, GPS: gps };
+        const exifBytes = piexif.dump(exifObj);
+        const newJpeg = piexif.insert(exifBytes, photo.jpegDataUrl);
+
+        outputs.push({ id: photo.id, name: `film_${photo.id}.jpg`, dataUrl: newJpeg });
       }
 
-      const exifDateTime = toExifDateTime(date, time);
-      if (exifDateTime) {
-        exif[piexif.ExifIFD.DateTimeOriginal] = exifDateTime;
-        exif[piexif.ExifIFD.DateTimeDigitized] = exifDateTime;
-        zeroth[piexif.ImageIFD.DateTime] = exifDateTime;
-      }
+      setResults(outputs);
 
-      // フィルム種類・ISOは標準EXIFに項目がないため ImageDescription に格納
-      const descParts = [];
-      if (effectiveFilmType) descParts.push(`Film: ${effectiveFilmType}`);
-      if (filmIso) descParts.push(`ISO: ${filmIso}`);
-      if (descParts.length > 0) {
-        zeroth[piexif.ImageIFD.ImageDescription] = descParts.join(" / ");
-      }
-
-      if (lat != null && lng != null) {
-        gps[piexif.GPSIFD.GPSLatitudeRef] = lat >= 0 ? "N" : "S";
-        gps[piexif.GPSIFD.GPSLatitude] = toDMSRational(lat);
-        gps[piexif.GPSIFD.GPSLongitudeRef] = lng >= 0 ? "E" : "W";
-        gps[piexif.GPSIFD.GPSLongitude] = toDMSRational(lng);
-      }
-
-      const exifObj = { "0th": zeroth, Exif: exif, GPS: gps };
-      const exifBytes = piexif.dump(exifObj);
-      const newJpeg = piexif.insert(exifBytes, jpegDataUrl);
-
-      setResultUrl(newJpeg);
-
-      // iOSネイティブブリッジがあれば写真ライブラリに保存を依頼
       const bridge = window?.webkit?.messageHandlers?.savePhoto;
       if (bridge) {
-        const base64 = newJpeg.split(",")[1];
-        bridge.postMessage({
-          base64,
-          fileName: `film_${Date.now()}.jpg`,
+        outputs.forEach((o) => {
+          bridge.postMessage({ base64: o.dataUrl.split(",")[1], fileName: o.name });
         });
       }
     } catch (e) {
@@ -304,107 +431,85 @@ export default function FilmPhotoEditor() {
     }
   };
 
+  const handleShareAll = async () => {
+    try {
+      const files = await Promise.all(
+        results.map(async (r) => {
+          const res = await fetch(r.dataUrl);
+          const blob = await res.blob();
+          return new File([blob], r.name, { type: "image/jpeg" });
+        })
+      );
+      if (navigator.canShare && navigator.canShare({ files })) {
+        await navigator.share({ files, title: "フィルム写真" });
+        return;
+      }
+    } catch (e) {
+      // フォールバックへ
+    }
+    setError("一括共有に対応していません。各写真ごとの保存ボタンを使ってください");
+  };
+
+  const handleShareOne = async (result) => {
+    try {
+      const res = await fetch(result.dataUrl);
+      const blob = await res.blob();
+      const file = new File([blob], result.name, { type: "image/jpeg" });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title: "フィルム写真" });
+        return;
+      }
+    } catch (e) {
+      // フォールバックへ
+    }
+    const win = window.open();
+    if (win) {
+      win.document.write(
+        `<img src="${result.dataUrl}" style="max-width:100%" />
+         <p style="font-family:sans-serif;color:#555">この画像を長押しして「写真に追加」を選んでください</p>`
+      );
+    }
+  };
+
   return (
     <div style={styles.page}>
-      <link
-        rel="stylesheet"
-        href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css"
-      />
+      <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" />
       <h1 style={styles.title}>フィルム写真メタデータ編集</h1>
 
       <section style={styles.section}>
-        <label style={styles.uploadLabel}>
-          {previewUrl ? "写真を変更" : "写真を選択"}
-          <input
-            type="file"
-            accept="image/*"
-            onChange={handleFileChange}
-            style={{ display: "none" }}
-          />
-        </label>
-        {loadingImage && <p style={styles.hint}>読み込み中...</p>}
-        {previewUrl && (
-          <img src={previewUrl} alt="preview" style={styles.preview} />
-        )}
-      </section>
-
-      <section style={styles.section}>
-        <h2 style={styles.h2}>撮影日時</h2>
-        <div style={styles.row}>
-          <input
-            type="date"
-            value={date}
-            onChange={(e) => setDate(e.target.value)}
-            style={styles.input}
-          />
-          <input
-            type="time"
-            value={time}
-            onChange={(e) => setTime(e.target.value)}
-            style={styles.input}
-          />
-        </div>
-      </section>
-
-      <section style={styles.section}>
-        <h2 style={styles.h2}>カメラ</h2>
-        <select
+        <h2 style={styles.h2}>共通設定(全写真に適用)</h2>
+        <PresetField
+          label="カメラ"
+          options={cameraOptions}
           value={cameraPreset}
-          onChange={(e) => setCameraPreset(e.target.value)}
-          style={styles.select}
-        >
-          {CAMERA_PRESETS.map((c) => (
-            <option key={c} value={c}>
-              {c}
-            </option>
-          ))}
-        </select>
-        {cameraPreset === "その他(手入力)" && (
-          <div style={styles.row}>
-            <input
-              type="text"
-              placeholder="メーカー(例: Nikon)"
-              value={cameraMake}
-              onChange={(e) => setCameraMake(e.target.value)}
-              style={styles.input}
-            />
-            <input
-              type="text"
-              placeholder="機種名(例: FM2)"
-              value={cameraModel}
-              onChange={(e) => setCameraModel(e.target.value)}
-              style={styles.input}
-            />
-          </div>
-        )}
-      </section>
-
-      <section style={styles.section}>
-        <h2 style={styles.h2}>フィルム</h2>
-        <select
+          onChange={setCameraPreset}
+          customValue={cameraCustom}
+          onCustomChange={setCameraCustom}
+          onRegister={(v) => registerPreset("cameras", v)}
+        />
+        <PresetField
+          label="レンズ"
+          options={lensOptions}
+          value={lensPreset}
+          onChange={setLensPreset}
+          customValue={lensCustom}
+          onCustomChange={setLensCustom}
+          onRegister={(v) => registerPreset("lenses", v)}
+        />
+        <PresetField
+          label="フィルム"
+          options={filmOptions}
           value={filmPreset}
-          onChange={(e) => setFilmPreset(e.target.value)}
-          style={styles.select}
-        >
-          {FILM_PRESETS.map((f) => (
-            <option key={f} value={f}>
-              {f}
-            </option>
-          ))}
-        </select>
-        <div style={styles.row}>
-          {filmPreset === "その他(手入力)" && (
-            <input
-              type="text"
-              placeholder="フィルム名(例: CineStill 800T)"
-              value={filmType}
-              onChange={(e) => setFilmType(e.target.value)}
-              style={styles.input}
-            />
-          )}
+          onChange={setFilmPreset}
+          customValue={filmCustom}
+          onCustomChange={setFilmCustom}
+          onRegister={(v) => registerPreset("films", v)}
+        />
+        <div style={styles.presetField}>
+          <label style={styles.smallLabel}>ISO</label>
           <input
             type="text"
-            placeholder="ISO(例: 400)"
+            placeholder="例: 400"
             value={filmIso}
             onChange={(e) => setFilmIso(e.target.value)}
             style={styles.input}
@@ -413,108 +518,121 @@ export default function FilmPhotoEditor() {
       </section>
 
       <section style={styles.section}>
-        <h2 style={styles.h2}>位置情報</h2>
-        <div style={styles.row}>
-          <input
-            type="text"
-            placeholder="住所・地名を入力"
-            value={address}
-            onChange={(e) => setAddress(e.target.value)}
-            style={{ ...styles.input, flex: 1 }}
-          />
-          <button onClick={handleAddressSearch} style={styles.smallButton}>
-            検索
-          </button>
+        <h2 style={styles.h2}>写真(複数選択可)</h2>
+        <label style={styles.uploadLabel}>
+          写真を選択(複数可)
+          <input type="file" accept="image/*" multiple onChange={handleFilesChange} style={{ display: "none" }} />
+        </label>
+        {loadingPhotos && <p style={styles.hint}>読み込み中...</p>}
+
+        <div style={styles.photoGrid}>
+          {photos.map((p) => (
+            <div
+              key={p.id}
+              style={{
+                ...styles.photoCard,
+                outline: p.id === activePhotoId ? "2px solid #222" : "1px solid #ddd",
+              }}
+            >
+              <img src={p.previewUrl} alt="thumb" style={styles.thumb} onClick={() => selectActivePhoto(p.id)} />
+              <div style={styles.row}>
+                <input
+                  type="date"
+                  value={p.date}
+                  onChange={(e) => updatePhotoField(p.id, "date", e.target.value)}
+                  style={styles.inputSmall}
+                />
+                <input
+                  type="time"
+                  value={p.time}
+                  onChange={(e) => updatePhotoField(p.id, "time", e.target.value)}
+                  style={styles.inputSmall}
+                />
+              </div>
+              <button type="button" onClick={() => selectActivePhoto(p.id)} style={styles.tinyButton}>
+                {p.id === activePhotoId ? "位置情報 編集中" : "位置情報を設定"}
+              </button>
+              {p.lat != null && (
+                <p style={styles.hintTiny}>
+                  {p.lat.toFixed(4)}, {p.lng.toFixed(4)}
+                </p>
+              )}
+              <button type="button" onClick={() => removePhoto(p.id)} style={styles.removeButton}>
+                削除
+              </button>
+            </div>
+          ))}
         </div>
-        {geoStatus && <p style={styles.hint}>{geoStatus}</p>}
-        <div ref={mapRef} style={styles.map} />
-        {lat != null && lng != null && (
-          <p style={styles.hint}>
-            緯度: {lat.toFixed(6)} / 経度: {lng.toFixed(6)}
-          </p>
-        )}
       </section>
+
+      {photos.length > 0 && (
+        <section style={styles.section}>
+          <h2 style={styles.h2}>
+            位置情報(選択中: {photos.findIndex((p) => p.id === activePhotoId) + 1 || "-"} 枚目)
+          </h2>
+          <div style={styles.row}>
+            <input
+              type="text"
+              placeholder="住所・地名を入力"
+              value={addressInput}
+              onChange={(e) => setAddressInput(e.target.value)}
+              style={{ ...styles.input, flex: 1 }}
+            />
+            <button onClick={handleAddressSearch} style={styles.smallButton}>
+              検索
+            </button>
+          </div>
+          {geoStatus && <p style={styles.hint}>{geoStatus}</p>}
+          <div ref={mapRef} style={styles.map} />
+          <button type="button" onClick={copyActiveLocationToAll} style={styles.smallButtonFull}>
+            この位置情報を全ての写真に適用
+          </button>
+        </section>
+      )}
 
       {error && <p style={styles.error}>{error}</p>}
 
-      <button
-        onClick={handleSave}
-        disabled={saving || !jpegDataUrl}
-        style={styles.saveButton}
-      >
-        {saving ? "保存中..." : "EXIFを書き込んで保存"}
+      <button onClick={handleSaveAll} disabled={saving || photos.length === 0} style={styles.saveButton}>
+        {saving ? "保存中..." : `全${photos.length}枚にEXIFを書き込んで保存`}
       </button>
 
-      {resultUrl && (
+      {results.length > 0 && (
         <div style={styles.resultBox}>
-          <img src={resultUrl} alt="result" style={styles.preview} />
-
-          <button onClick={() => handleShareOrDownload(resultUrl)} style={styles.saveButton}>
-            写真アプリに保存する
-          </button>
-
-          <p style={styles.hint}>
-            共有シートが開かない場合は、上の画像を長押しして「写真に追加」を
-            選んでください。
-          </p>
+          {results.length > 1 && (
+            <button onClick={handleShareAll} style={styles.saveButton}>
+              まとめて写真アプリに保存する({results.length}枚)
+            </button>
+          )}
+          <div style={styles.photoGrid}>
+            {results.map((r) => (
+              <div key={r.id} style={styles.photoCard}>
+                <img src={r.dataUrl} alt="result" style={styles.thumb} />
+                <button onClick={() => handleShareOne(r)} style={styles.tinyButton}>
+                  この写真を保存
+                </button>
+              </div>
+            ))}
+          </div>
+          <p style={styles.hint}>共有シートが開かない場合は、画像を長押しして「写真に追加」を選んでください。</p>
         </div>
       )}
     </div>
   );
 }
 
-// ---- 保存結果の共有/ダウンロード処理 ----
-// iOS Safari は <a download> がdata URLに対して効かないことが多いため、
-// Web Share API (navigator.share) で共有シートを開き、そこから
-// 「画像を保存」させるのが最も確実。対応していない場合は
-// 新しいタブで画像を開き、長押し保存を案内する。
-async function handleShareOrDownload(dataUrl) {
-  try {
-    const res = await fetch(dataUrl);
-    const blob = await res.blob();
-    const fileName = `film_${Date.now()}.jpg`;
-    const file = new File([blob], fileName, { type: "image/jpeg" });
-
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      await navigator.share({
-        files: [file],
-        title: "フィルム写真",
-      });
-      return;
-    }
-  } catch (e) {
-    // share自体が失敗/キャンセルされた場合は下のフォールバックへ
-  }
-
-  // フォールバック: 新しいタブで画像を開き、長押し保存を促す
-  const win = window.open();
-  if (win) {
-    win.document.write(
-      `<img src="${dataUrl}" style="max-width:100%" />
-       <p style="font-family:sans-serif;color:#555">
-         この画像を長押しして「写真に追加」を選んでください
-       </p>`
-    );
-  }
-}
-
-// ---- スタイル(ひとあし系のフラットデザインに寄せたシンプルな配色) ----
 const styles = {
   page: {
-    maxWidth: 480,
+    maxWidth: 520,
     margin: "0 auto",
     padding: "20px 16px 60px",
-    fontFamily:
-      "-apple-system, BlinkMacSystemFont, 'Hiragino Sans', sans-serif",
+    fontFamily: "-apple-system, BlinkMacSystemFont, 'Hiragino Sans', sans-serif",
     color: "#222",
   },
   title: { fontSize: 20, fontWeight: 700, marginBottom: 20 },
-  section: {
-    marginBottom: 24,
-    paddingBottom: 20,
-    borderBottom: "1px solid #eee",
-  },
+  section: { marginBottom: 24, paddingBottom: 20, borderBottom: "1px solid #eee" },
   h2: { fontSize: 14, fontWeight: 600, marginBottom: 10, color: "#555" },
+  presetField: { marginBottom: 14 },
+  smallLabel: { display: "block", fontSize: 12, color: "#888", marginBottom: 4 },
   uploadLabel: {
     display: "inline-block",
     padding: "10px 18px",
@@ -524,44 +642,43 @@ const styles = {
     fontSize: 14,
     cursor: "pointer",
   },
-  preview: {
-    display: "block",
-    marginTop: 14,
-    width: "100%",
-    borderRadius: 8,
-    objectFit: "cover",
-  },
   row: { display: "flex", gap: 8, marginBottom: 8 },
-  input: {
-    flex: 1,
-    padding: "10px 12px",
-    border: "1px solid #ddd",
-    borderRadius: 8,
-    fontSize: 14,
-  },
-  select: {
-    width: "100%",
-    padding: "10px 12px",
-    border: "1px solid #ddd",
-    borderRadius: 8,
-    fontSize: 14,
-    marginBottom: 8,
-  },
-  map: {
-    height: 260,
-    borderRadius: 8,
-    overflow: "hidden",
-    marginTop: 8,
-  },
+  input: { flex: 1, padding: "10px 12px", border: "1px solid #ddd", borderRadius: 8, fontSize: 14 },
+  inputSmall: { flex: 1, padding: "6px 8px", border: "1px solid #ddd", borderRadius: 6, fontSize: 12 },
+  select: { width: "100%", padding: "10px 12px", border: "1px solid #ddd", borderRadius: 8, fontSize: 14, marginBottom: 6 },
+  map: { height: 260, borderRadius: 8, overflow: "hidden", marginTop: 8, marginBottom: 10 },
   hint: { fontSize: 12, color: "#888", marginTop: 4 },
+  hintTiny: { fontSize: 10, color: "#999", margin: "4px 0" },
   error: { color: "#c0392b", fontSize: 13, marginBottom: 12 },
-  smallButton: {
-    padding: "0 16px",
-    background: "#222",
-    color: "#fff",
+  smallButton: { padding: "0 16px", background: "#222", color: "#fff", border: "none", borderRadius: 8, fontSize: 14 },
+  smallButtonFull: {
+    width: "100%",
+    padding: "10px 0",
+    background: "#eee",
+    color: "#222",
     border: "none",
     borderRadius: 8,
-    fontSize: 14,
+    fontSize: 13,
+    marginTop: 4,
+  },
+  tinyButton: {
+    width: "100%",
+    padding: "6px 0",
+    background: "#f2f2f2",
+    color: "#222",
+    border: "1px solid #ddd",
+    borderRadius: 6,
+    fontSize: 11,
+    marginTop: 6,
+  },
+  removeButton: {
+    width: "100%",
+    padding: "4px 0",
+    background: "transparent",
+    color: "#c0392b",
+    border: "none",
+    fontSize: 11,
+    marginTop: 4,
   },
   saveButton: {
     width: "100%",
@@ -573,17 +690,15 @@ const styles = {
     fontSize: 15,
     fontWeight: 600,
     cursor: "pointer",
+    marginBottom: 10,
   },
-  downloadLink: {
-    display: "block",
-    textAlign: "center",
-    marginTop: 14,
-    fontSize: 14,
-    color: "#2266cc",
+  resultBox: { marginTop: 20, paddingTop: 20, borderTop: "1px solid #eee" },
+  photoGrid: {
+    display: "grid",
+    gridTemplateColumns: "repeat(auto-fill, minmax(130px, 1fr))",
+    gap: 10,
+    marginTop: 12,
   },
-  resultBox: {
-    marginTop: 20,
-    paddingTop: 20,
-    borderTop: "1px solid #eee",
-  },
+  photoCard: { borderRadius: 8, padding: 8, background: "#fafafa" },
+  thumb: { width: "100%", height: 100, objectFit: "cover", borderRadius: 6, cursor: "pointer" },
 };
