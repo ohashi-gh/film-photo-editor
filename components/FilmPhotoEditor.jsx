@@ -185,6 +185,11 @@ export default function FilmPhotoEditor() {
   const mapInstanceRef = useRef(null);
   const markerRef = useRef(null);
   const leafletRef = useRef(null);
+  const activePhotoIdRef = useRef(null);
+
+  useEffect(() => {
+    activePhotoIdRef.current = activePhotoId;
+  }, [activePhotoId]);
 
   useEffect(() => {
     setCustomPresets(loadCustomPresets());
@@ -223,8 +228,13 @@ export default function FilmPhotoEditor() {
       }).addTo(map);
 
       map.on("click", (e) => {
-        applyLocationToActive(e.latlng.lat, e.latlng.lng);
-        reverseGeocode(e.latlng.lat, e.latlng.lng);
+        const id = activePhotoIdRef.current;
+        if (!id) {
+          setError("先に写真を選択してください(サムネイルをタップ)");
+          return;
+        }
+        applyLocationToActive(e.latlng.lat, e.latlng.lng, id);
+        reverseGeocode(e.latlng.lat, e.latlng.lng, id);
       });
 
       mapInstanceRef.current = map;
@@ -246,21 +256,30 @@ export default function FilmPhotoEditor() {
     if (markerRef.current) {
       markerRef.current.setLatLng([latVal, lngVal]);
     } else {
-      markerRef.current = L.marker([latVal, lngVal]).addTo(map);
+      markerRef.current = L.marker([latVal, lngVal], { draggable: true }).addTo(map);
+      markerRef.current.on("dragend", (e) => {
+        const { lat, lng } = e.target.getLatLng();
+        const id = activePhotoIdRef.current;
+        if (!id) return;
+        setPhotos((prev) => prev.map((p) => (p.id === id ? { ...p, lat, lng } : p)));
+        reverseGeocode(lat, lng, id);
+      });
     }
     map.setView([latVal, lngVal], map.getZoom() < 14 ? 15 : map.getZoom());
   }, []);
 
-  const applyLocationToActive = (latVal, lngVal) => {
-    if (!activePhotoId) return;
+  const applyLocationToActive = (latVal, lngVal, idOverride) => {
+    const id = idOverride || activePhotoId;
+    if (!id) return;
     setPhotos((prev) =>
-      prev.map((p) => (p.id === activePhotoId ? { ...p, lat: latVal, lng: lngVal } : p))
+      prev.map((p) => (p.id === id ? { ...p, lat: latVal, lng: lngVal } : p))
     );
     placeMarker(latVal, lngVal);
   };
 
   const handleAddressSearch = async () => {
-    if (!addressInput.trim() || !activePhotoId) return;
+    const id = activePhotoId;
+    if (!addressInput.trim() || !id) return;
     setGeoStatus("検索中...");
     try {
       const res = await fetch(
@@ -271,9 +290,9 @@ export default function FilmPhotoEditor() {
       if (data && data[0]) {
         const latVal = parseFloat(data[0].lat);
         const lngVal = parseFloat(data[0].lon);
-        applyLocationToActive(latVal, lngVal);
+        applyLocationToActive(latVal, lngVal, id);
         setPhotos((prev) =>
-          prev.map((p) => (p.id === activePhotoId ? { ...p, address: addressInput } : p))
+          prev.map((p) => (p.id === id ? { ...p, address: addressInput } : p))
         );
         setGeoStatus("");
       } else {
@@ -284,17 +303,18 @@ export default function FilmPhotoEditor() {
     }
   };
 
-  const reverseGeocode = async (latVal, lngVal) => {
+  const reverseGeocode = async (latVal, lngVal, idOverride) => {
+    const id = idOverride || activePhotoId;
     try {
       const res = await fetch(
         `https://nominatim.openstreetmap.org/reverse?format=json&lat=${latVal}&lon=${lngVal}`,
         { headers: { Accept: "application/json" } }
       );
       const data = await res.json();
-      if (data && data.display_name && activePhotoId) {
+      if (data && data.display_name && id) {
         setAddressInput(data.display_name);
         setPhotos((prev) =>
-          prev.map((p) => (p.id === activePhotoId ? { ...p, address: data.display_name } : p))
+          prev.map((p) => (p.id === id ? { ...p, address: data.display_name } : p))
         );
       }
     } catch (e) {
@@ -583,6 +603,9 @@ export default function FilmPhotoEditor() {
             </button>
           </div>
           {geoStatus && <p style={styles.hint}>{geoStatus}</p>}
+          <p style={styles.hint}>
+            地図をタップしてピンを設置、またはピンをドラッグして位置を調整できます。
+          </p>
           <div ref={mapRef} style={styles.map} />
           <button type="button" onClick={copyActiveLocationToAll} style={styles.smallButtonFull}>
             この位置情報を全ての写真に適用
